@@ -113,6 +113,7 @@ input.otp{text-align:center;letter-spacing:.5em;font-size:1.6rem;font-family:'Fr
 .week-selector-w3{display:flex;align-items:center;gap:8px;margin-bottom:18px;}
 .week-selector-w3 select{flex:1;margin-bottom:0;}
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 </head>
 <body>
 <div class="wrap">
@@ -177,6 +178,243 @@ input.otp{text-align:center;letter-spacing:.5em;font-size:1.6rem;font-family:'Fr
    PASTE YOUR APPS SCRIPT /exec URL HERE
    ============================================================ */
 const BACKEND_URL = "https://script.google.com/macros/s/AKfycbzeZaUXvfqsA1oVqwwnSxdn_JJrYnCJQ5-3vA0-TCJSjMZUP2tRMEl-PawqlxZ5opGbXg/exec";
+
+/* ============================================================
+   ADMIN SIGN-IN (Step 2 of the admin lock)
+   Admins sign in with their own account (Supabase). The session lives in this
+   browser tab only: closing the tab signs out. Every admin call to Apps Script
+   carries the sign-in token; Apps Script checks it with Supabase.
+   Sensitive actions (deleting, payment slips, DUPR export, publishing points)
+   ask for the code from the authenticator app, then not again for 12 hours.
+   The old shared admin key still works as a backup ("Use the admin key instead").
+   Public reads are sent unchanged.
+   ============================================================ */
+const PBA_SB_URL='https://neubnmwtxnsdzlhmvvkr.supabase.co';
+const PBA_SB_KEY='sb_publishable_JCaPkfKq4nk5dqW_xYv9bw_EKs0JOau';
+const PBA_KEY_STORE='pb_admin_key';
+const PBA=(function(){
+  let sb=null, askBox=null, lastMsg='', who=null;
+  const _f=window.fetch.bind(window);
+  const css=document.createElement('style');
+  css.textContent='.pba-ov{position:fixed;inset:0;z-index:9999;background:rgba(28,42,31,.55);display:flex;align-items:center;justify-content:center;padding:16px;font-family:Nunito,sans-serif}'
+   +'.pba-card{background:#f4f8f3;border-radius:20px;padding:22px 20px;max-width:380px;width:100%;color:#1c2a1f;box-shadow:0 10px 30px rgba(0,0,0,.25);max-height:92vh;overflow:auto}'
+   +'.pba-card h2{font-family:Fredoka,sans-serif;font-weight:700;font-size:1.25rem;margin:0 0 6px}'
+   +'.pba-msg{font-size:.9rem;color:#4d5f50;margin:0 0 14px;line-height:1.4}'
+   +'.pba-err{font-size:.88rem;color:#b3261e;font-weight:700;margin:0 0 10px;min-height:1.1em}'
+   +'.pba-card label{display:block;font-weight:800;font-size:.8rem;color:#4d5f50;margin:0 0 5px}'
+   +'.pba-card input[type=email],.pba-card input[type=password],.pba-card input[type=text]{width:100%;box-sizing:border-box;padding:12px 14px;border-radius:12px;border:1px solid #cfd8cc;font-size:1rem;margin-bottom:12px;background:#fff;color:#1c2a1f}'
+   +'.pba-card input.pba-code{letter-spacing:.35em;text-align:center;font-size:1.4rem;font-weight:800}'
+   +'.pba-btn{width:100%;padding:12px;border:none;border-radius:12px;background:#8bb800;color:#10200f;font-weight:800;font-size:1rem;cursor:pointer;font-family:inherit}'
+   +'.pba-btn:disabled{opacity:.6;cursor:default}'
+   +'.pba-link{display:block;margin:12px auto 0;background:none;border:none;color:#2c6a73;font-weight:800;font-size:.85rem;cursor:pointer;text-decoration:underline;font-family:inherit}'
+   +'.pba-qr{display:block;margin:0 auto 10px;width:190px;height:190px;background:#fff;border-radius:12px;padding:6px;box-sizing:border-box}'
+   +'.pba-sec{font:700 .8rem/1.3 ui-monospace,Menlo,monospace;background:#fff;border:1px dashed #cfd8cc;border-radius:10px;padding:8px 10px;word-break:break-all;margin:0 0 12px;text-align:center}'
+   +'.pba-chip{position:fixed;right:10px;bottom:10px;z-index:90;display:flex;gap:8px;align-items:center;font:800 11px Nunito,sans-serif;background:#1c2a1f;color:#fff;border-radius:9px;padding:6px 10px;opacity:.85}'
+   +'.pba-chip button{background:none;border:none;color:#a8d600;font:800 11px Nunito,sans-serif;cursor:pointer;padding:0;text-decoration:underline}';
+  document.head.appendChild(css);
+
+  function client(){
+    if(sb) return sb;
+    if(!window.supabase||!window.supabase.createClient) return null;
+    sb=window.supabase.createClient(PBA_SB_URL,PBA_SB_KEY,{auth:{storage:window.sessionStorage,storageKey:'pb-admin-auth',persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
+    sb.auth.onAuthStateChange((ev,s)=>{ who=s&&s.user?s.user.email:null; chip(); });
+    return sb;
+  }
+  function keyGet(){ try{ return sessionStorage.getItem(PBA_KEY_STORE)||''; }catch(e){ return ''; } }
+  try{ localStorage.removeItem(PBA_KEY_STORE); }catch(e){}   // the old "remember on this device" key is forgotten, so sign-in is used from now on
+  function keySet(k){ try{ sessionStorage.setItem(PBA_KEY_STORE,k); }catch(e){} chip(); }
+  function keyForget(){ try{ sessionStorage.removeItem(PBA_KEY_STORE); localStorage.removeItem(PBA_KEY_STORE); }catch(e){} }
+
+  function el(tag,props,kids){ const n=document.createElement(tag); Object.keys(props||{}).forEach(k=>{ if(k==='text') n.textContent=props[k]; else if(k==='class') n.className=props[k]; else n.setAttribute(k,props[k]); }); (kids||[]).forEach(c=>n.appendChild(c)); return n; }
+  function overlay(card){ const ov=el('div',{class:'pba-ov'},[card]); document.body.appendChild(ov); return ov; }
+  function friendly(e){
+    const m=String(e&&e.message||e||''); const st=e&&e.status;
+    if(st===429||/rate limit|too many/i.test(m)) return 'Too many attempts. Please wait a few minutes and try again.';
+    if(/invalid login|invalid credentials/i.test(m)) return 'That email or password is not right.';
+    if(/invalid.*(code|token)|code.*invalid|expired/i.test(m)) return 'That code did not work. Check the code in your authenticator app and try again.';
+    if(/network|fetch/i.test(m)) return 'No connection. Check the internet and try again.';
+    return 'Something went wrong. Please try again.';
+  }
+
+  /* ---------- sign-in ---------- */
+  function signInOverlay(msg){
+    return new Promise(resolve=>{
+      const err=el('div',{class:'pba-err',role:'alert'}); err.textContent=msg||'';
+      const email=el('input',{type:'email',autocomplete:'username',id:'pba-email','aria-label':'Email'});
+      const pw=el('input',{type:'password',autocomplete:'current-password',id:'pba-pw','aria-label':'Password'});
+      const go=el('button',{class:'pba-btn',type:'submit',text:'Sign in'});
+      const useKey=el('button',{class:'pba-link',type:'button',text:'Use the admin key instead'});
+      const form=el('form',{},[
+        el('h2',{text:'Admin sign-in'}), el('p',{class:'pba-msg',text:'Sign in with your admin account to continue.'}), err,
+        el('label',{for:'pba-email',text:'Email'}),email, el('label',{for:'pba-pw',text:'Password'}),pw, go, useKey]);
+      const ov=overlay(el('div',{class:'pba-card'},[form])); setTimeout(()=>email.focus(),50);
+      form.onsubmit=async ev=>{
+        ev.preventDefault(); const c=client(); if(!c){ err.textContent='Sign-in could not load. Check the connection or use the admin key.'; return; }
+        if(!email.value.trim()||!pw.value) return;
+        go.disabled=true; err.textContent='';
+        try{
+          const r=await c.auth.signInWithPassword({email:email.value.trim(),password:pw.value});
+          if(r.error) throw r.error;
+          const st=await c.rpc('staff_status');
+          if(st.error||!st.data||st.data.staff!==true||st.data.role!=='admin'){ await c.auth.signOut(); throw new Error('notadmin'); }
+          ov.remove(); resolve('login');
+          setTimeout(()=>offerEnrol(),300);
+        }catch(e){
+          err.textContent=String(e&&e.message)==='notadmin'?'This account is not an admin account.':friendly(e);
+          pw.value=''; go.disabled=false; pw.focus();
+        }
+      };
+      useKey.onclick=async ()=>{ ov.remove(); await keyOverlay(); resolve('key'); };
+    });
+  }
+  function keyOverlay(msg){
+    return new Promise(resolve=>{
+      const inp=el('input',{type:'password',autocomplete:'off','aria-label':'Admin key'});
+      const err=el('div',{class:'pba-err',role:'alert'}); err.textContent=msg||'';
+      const back=el('button',{class:'pba-link',type:'button',text:'Back to sign-in'});
+      const form=el('form',{},[el('h2',{text:'Admin key'}),el('p',{class:'pba-msg',text:'The shared admin key is a backup. Signing in with your account is better, and the only way to open payment slips or delete.'}),err,inp,el('button',{class:'pba-btn',type:'submit',text:'Unlock'}),back]);
+      const ov=overlay(el('div',{class:'pba-card'},[form])); setTimeout(()=>inp.focus(),50);
+      form.onsubmit=ev=>{ ev.preventDefault(); const k=inp.value.trim(); if(!k) return; keySet(k); ov.remove(); resolve(true); };
+      back.onclick=()=>{ ov.remove(); resolve(false); };
+    });
+  }
+
+  /* ---------- authenticator ---------- */
+  async function verifiedFactor(){
+    const c=client(); const r=await c.auth.mfa.listFactors();
+    const t=(r.data&&r.data.totp)||[]; return t.find(f=>f.status==='verified')||null;
+  }
+  // Authenticator setup. Shows the QR and the text code once; everyone sharing the login scans it before pressing Verify.
+  function enrolOverlay(required){
+    return new Promise(async resolve=>{
+      const c=client();
+      try{
+        const all=(await c.auth.mfa.listFactors()).data; // clear any half-finished setup
+        for(const f of ((all&&all.all)||[])) if(f.status!=='verified') await c.auth.mfa.unenroll({factorId:f.id});
+        const en=await c.auth.mfa.enroll({factorType:'totp',friendlyName:'PickleBee admin '+Date.now()});
+        if(en.error) throw en.error;
+        const err=el('div',{class:'pba-err',role:'alert'});
+        const code=el('input',{type:'text',inputmode:'numeric',pattern:'[0-9]*',maxlength:'6',autocomplete:'one-time-code',class:'pba-code','aria-label':'6-digit code',placeholder:'000000'});
+        const qr=el('img',{class:'pba-qr',alt:'QR code for your authenticator app'}); qr.src=qrSrc(en.data.totp.qr_code);
+        const sec=el('div',{class:'pba-sec'}); sec.textContent=en.data.totp.secret;
+        const go=el('button',{class:'pba-btn',type:'submit',text:'Verify and finish'});
+        const later=el('button',{class:'pba-link',type:'button',text:required?'Cancel':'Not now'});
+        const form=el('form',{},[el('h2',{text:'Set up your authenticator'}),
+          el('p',{class:'pba-msg',text:'Open an authenticator app (Google Authenticator, Microsoft Authenticator or Authy), add an account and scan this code. Everyone who shares this login should scan it on their own phone now, because it is shown only once.'}),
+          qr, el('p',{class:'pba-msg',text:'Cannot scan? Type this key into the app:'}), sec, err,
+          el('label',{for:'pba-c1',text:'Then enter the 6-digit code the app shows'}), code, go, later]);
+        code.id='pba-c1';
+        const ov=overlay(el('div',{class:'pba-card'},[form])); setTimeout(()=>code.focus(),50);
+        form.onsubmit=async ev=>{
+          ev.preventDefault(); if(!/^\d{6}$/.test(code.value.trim())) { err.textContent='Enter the 6 digits shown in the app.'; return; }
+          go.disabled=true; err.textContent='';
+          const v=await c.auth.mfa.challengeAndVerify({factorId:en.data.id,code:code.value.trim()});
+          if(v.error){ err.textContent=friendly(v.error); code.value=''; go.disabled=false; code.focus(); return; }
+          ov.remove(); resolve(true);
+        };
+        later.onclick=async ()=>{ try{ await c.auth.mfa.unenroll({factorId:en.data.id}); }catch(e){} ov.remove(); resolve(false); };
+      }catch(e){ alert_(friendly(e)); resolve(false); }
+    });
+  }
+  // The QR arrives as an SVG data URL; re-encode it so characters such as # cannot cut the address short.
+  function qrSrc(u){ const m=/^data:image\/svg\+xml;(?:charset=)?utf-8,([\s\S]*)$/.exec(String(u||'')); return m?'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(m[1]):(/^data:image\//.test(String(u||''))?u:''); }
+  function alert_(m){ const err=el('div',{class:'pba-err',text:m}); const b=el('button',{class:'pba-btn',type:'button',text:'OK'}); const ov=overlay(el('div',{class:'pba-card'},[el('h2',{text:'Authenticator'}),err,b])); b.onclick=()=>ov.remove(); }
+  async function offerEnrol(){
+    try{
+      if(sessionStorage.getItem('pba_enrol_offered')) return; sessionStorage.setItem('pba_enrol_offered','1');
+      const c=client(); if(!c||await verifiedFactor()) return;
+      const go=el('button',{class:'pba-btn',type:'button',text:'Set up now'}); const no=el('button',{class:'pba-link',type:'button',text:'Later'});
+      const ov=overlay(el('div',{class:'pba-card'},[el('h2',{text:'Set up your authenticator'}),el('p',{class:'pba-msg',text:'Deleting registrations, opening payment slips, the DUPR export and publishing points need a code from an authenticator app. Setting it up takes about a minute.'}),go,no]));
+      go.onclick=()=>{ ov.remove(); enrolOverlay(false); }; no.onclick=()=>ov.remove();
+    }catch(e){}
+  }
+  // Asks for the authenticator code (or runs the setup if none is set up). Resolves true when verified.
+  function codeOverlay(msg){
+    return new Promise(async resolve=>{
+      const c=client(); if(!c) return resolve(false);
+      let f=null; try{ f=await verifiedFactor(); }catch(e){}
+      if(!f){ resolve(await enrolOverlay(true)); return; }
+      const err=el('div',{class:'pba-err',role:'alert'}); err.textContent=msg||'';
+      const code=el('input',{type:'text',inputmode:'numeric',pattern:'[0-9]*',maxlength:'6',autocomplete:'one-time-code',class:'pba-code','aria-label':'6-digit code',placeholder:'000000',id:'pba-c2'});
+      const go=el('button',{class:'pba-btn',type:'submit',text:'Confirm'}); const no=el('button',{class:'pba-link',type:'button',text:'Cancel'});
+      const form=el('form',{},[el('h2',{text:'Enter your code'}),el('p',{class:'pba-msg',text:'This action needs the 6-digit code from your authenticator app. You will not be asked again on this device for 12 hours.'}),err,el('label',{for:'pba-c2',text:'Authenticator code'}),code,go,no]);
+      const ov=overlay(el('div',{class:'pba-card'},[form])); setTimeout(()=>code.focus(),50);
+      form.onsubmit=async ev=>{
+        ev.preventDefault(); if(!/^\d{6}$/.test(code.value.trim())){ err.textContent='Enter the 6 digits shown in the app.'; return; }
+        go.disabled=true; err.textContent='';
+        const v=await c.auth.mfa.challengeAndVerify({factorId:f.id,code:code.value.trim()});
+        if(v.error){ err.textContent=friendly(v.error); code.value=''; go.disabled=false; code.focus(); return; }
+        ov.remove(); resolve(true);
+      };
+      no.onclick=()=>{ ov.remove(); resolve(false); };
+    });
+  }
+
+  /* ---------- credential for each call ---------- */
+  function box(p){ if(askBox) return askBox; askBox=p.finally(()=>{ askBox=null; }); return askBox; }
+  async function token(){ const c=client(); if(!c) return ''; try{ const r=await c.auth.getSession(); return (r.data&&r.data.session&&r.data.session.access_token)||''; }catch(e){ return ''; } }
+  async function credential(){
+    for(let i=0;i<6;i++){
+      const k=keyGet(); if(k) return {adminKey:k};
+      const t=await token(); if(t) return {accessToken:t};
+      const msg=lastMsg; lastMsg='';
+      await box(client()?signInOverlay(msg):keyOverlay(msg||'Sign-in could not load. Enter the admin key.'));
+    }
+    return {};
+  }
+
+  function install(opts){
+    const base=opts.backendUrl, match=opts.match||(()=>true);
+    window.fetch=async function(url,o){
+      if(typeof url!=='string'||url.indexOf(base)!==0) return _f(url,o);
+      let payload=null;
+      if(/[?&]action=dashboard(&|$)/.test(url)){
+        payload={action:'dashboard'};
+        try{ const wk=new URL(url).searchParams.get('week'); if(wk) payload.week=Number(wk); }catch(e){}
+      }else if(o&&String(o.method||'').toUpperCase()==='POST'&&typeof o.body==='string'){
+        try{ payload=JSON.parse(o.body); }catch(e){}
+      }
+      if(!payload||!match(payload)) return _f(url,o);
+      let res=null, refreshed=false;
+      for(let n=0;n<5;n++){
+        const cred=await credential();
+        res=await _f(base,Object.assign({},o||{},{method:'POST',body:JSON.stringify(Object.assign({},payload,cred))}));
+        let j=null; try{ j=await res.clone().json(); }catch(e){}
+        if(!j) return res;
+        if(j.needMfa&&cred.accessToken){ if(!(await box(codeOverlay()))) return res; continue; }
+        if(j.needKey||j.needSignIn){
+          if(cred.accessToken&&!refreshed){ refreshed=true; try{ await client().auth.refreshSession(); }catch(e){} continue; }
+          if(cred.adminKey){ keyForget(); lastMsg='That admin key did not work.'; }
+          else { try{ await client().auth.signOut(); }catch(e){} lastMsg='Your sign-in has expired or could not be checked. Please sign in again, or use the admin key.'; }
+          continue;
+        }
+        return res;
+      }
+      return res;
+    };
+  }
+
+  /* ---------- corner chip ---------- */
+  function chip(){
+    let c=document.getElementById('pba-chip'); const k=keyGet();
+    if(!who&&!k){ if(c) c.remove(); return; }
+    if(!c){ c=el('div',{class:'pba-chip',id:'pba-chip'}); document.body.appendChild(c); }
+    c.textContent=''; const t=el('span',{}); t.textContent=who?who:'Admin key'; const b=el('button',{type:'button',text:who?'Sign out':'Lock'});
+    b.onclick=async ()=>{ keyForget(); try{ sessionStorage.removeItem('pba_enrol_offered'); }catch(e){} try{ if(client()) await client().auth.signOut(); }catch(e){} location.reload(); };
+    c.appendChild(t); c.appendChild(b);
+  }
+  window.addEventListener('DOMContentLoaded',()=>{
+    const c=client(); if(c) c.auth.getSession().then(r=>{ who=r.data&&r.data.session?r.data.session.user.email:null; chip(); }); else chip();
+  });
+
+  return {
+    install:install,
+    // Ask for the authenticator code (used by "Unlock slips"). Resolves true when verified.
+    needCode:async ()=>{ const c=client(); if(!c) return false; return box(codeOverlay()); },
+    signedIn:async ()=>!!(await token()),
+  };
+})();
+PBA.install({backendUrl:BACKEND_URL,match:p=>p&&p.action==='viewBracketPublic'});
 
 // All 9 categories
 const CATS = [
@@ -259,9 +497,9 @@ function updateLoginModeUI(){
   const cw=computeCurrentWeek();
   const isPast=SELECTED_WEEK_W3!==cw;
   document.getElementById('otpFieldWrap').style.display='block'; // always visible now — just swaps which input shows
-  document.getElementById('otpFieldLabel').textContent=isPast?'Admin key':'Access code (OTP)';
+  document.getElementById('otpFieldLabel').textContent=isPast?'Past weeks are for admins. You will be asked to sign in next.':'Access code (OTP)';
   document.getElementById('otpIn').style.display=isPast?'none':'block';
-  document.getElementById('pwIn').style.display=isPast?'block':'none';
+  document.getElementById('pwIn').style.display='none';
   document.getElementById('pwIn').value=''; // clear any stale password whenever the week selection changes
   document.getElementById('loginBtn').textContent=isPast?'View Results':'Continue';
 }
@@ -295,17 +533,15 @@ async function authenticate(restoreCourt){
   const err=document.getElementById('loginErr'); err.classList.remove('show');
 
   if(isPast){
-    // History browsing needs the admin key (the same key as Websites 2 and 4).
+    // History browsing needs an admin sign-in (asked for by the sign-in screen when the call is made).
     // The server checks it and still refuses the current week.
-    const pw=document.getElementById('pwIn').value.trim();
-    if(!pw){ err.textContent='Enter the admin key to view this week.'; err.classList.add('show'); return; }
     try{
       const res=await fetch(BACKEND_URL,{method:'POST',body:JSON.stringify({
-        action:'viewBracketPublic',week:SELECTED_WEEK_W3,category:cat,adminKey:pw,
+        action:'viewBracketPublic',week:SELECTED_WEEK_W3,category:cat,
       })});
       const out=await res.json();
       if(!out.ok){ err.textContent=out.error||'Could not load results.'; err.classList.add('show'); return; }
-      S.category=cat; S.label=out.label; S.bracket=out; S.court=null; S.readOnly=true; S.week=SELECTED_WEEK_W3; S.password=pw;
+      S.category=cat; S.label=out.label; S.bracket=out; S.court=null; S.readOnly=true; S.week=SELECTED_WEEK_W3;
       enterHistoryView();
     }catch(e){ err.textContent='Network error. Check your connection.'; err.classList.add('show'); }
     return;
@@ -325,7 +561,7 @@ async function authenticate(restoreCourt){
 }
 function pickCourt(c){ S.court=c; sessionStorage.setItem('pb_court',c); enterScoring(); }
 function backToCourt(){ stopPoll(); show('scrCourt'); }
-function logout(){ stopPoll(); sessionStorage.clear(); S={category:null,label:null,otp:null,court:null,bracket:null,readOnly:false,week:null,password:null}; document.getElementById('otpIn').value=''; document.getElementById('pwIn').value=''; show('scrLogin'); }
+function logout(){ stopPoll(); const keepAuth=sessionStorage.getItem('pb-admin-auth'); sessionStorage.clear(); if(keepAuth) sessionStorage.setItem('pb-admin-auth',keepAuth); S={category:null,label:null,otp:null,court:null,bracket:null,readOnly:false,week:null,password:null}; document.getElementById('otpIn').value=''; document.getElementById('pwIn').value=''; show('scrLogin'); }
 function enterScoring(){ show('scrScore'); showLiveModeControls(); renderScore(); startPoll(); }
 function enterHistoryView(){ show('scrScore'); showReadOnlyModeControls(); renderScore(); }
 
@@ -346,7 +582,7 @@ async function refresh(manual){
   if(!manual && Date.now()-lastInteractionTime < 10000) return;
   try{
     const body = S.readOnly
-      ? {action:'viewBracketPublic',week:S.week,category:S.category,adminKey:S.password}
+      ? {action:'viewBracketPublic',week:S.week,category:S.category}
       : {action:'getBracket',category:S.category,otp:S.otp};
     const res=await fetch(BACKEND_URL,{method:'POST',body:JSON.stringify(body)});
     const out=await res.json();
